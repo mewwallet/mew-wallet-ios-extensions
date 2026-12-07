@@ -36,14 +36,14 @@ public final class ThreadSafe<T>: @unchecked Sendable {
     self._value = wrappedValue
   }
   
-  public func read<V>(_ f: (T) -> V) -> V {
+  public func read<V>(_ f: (T) throws -> V) rethrows -> V {
     self._lock.lock(); defer { self._lock.unlock() }
-    return f(self._value)
+    return try f(self._value)
   }
   
   @discardableResult
-  public func write<V>(_ f: (inout T) -> V) -> V {
+  public func write<V>(_ f: (inout T) throws -> V) rethrows -> V {
     self._lock.lock(); defer { self._lock.unlock() }
-    return f(&self._value)
+    return try f(&self._value)
   }
 }
