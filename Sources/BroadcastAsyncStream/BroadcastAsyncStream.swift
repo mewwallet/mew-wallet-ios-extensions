@@ -1,123 +1,124 @@
 //
-//  File.swift
-//  
+//  BroadcastAsyncStream.swift
+//
 //
 //  Created by Mikhail Nikanorov on 3/7/24.
 //
 
 import Foundation
+import os
 
+/// An async sequence with any number of consumers: every value yielded goes to each consumer iterating at that time.
+///
+/// Values yielded before the first consumer arrives are buffered with `bufferingPolicy` and go to that first consumer.
+/// After that, a value yielded while nobody iterates is dropped. Consumers can come and go at any time; a consumer that
+/// arrives after `finish()` gets an already finished sequence.
 public struct BroadcastAsyncStream<Element: Sendable>: AsyncSequence, Sendable, Identifiable {
   public typealias AsyncIterator = AsyncStream<Element>.Iterator
-  
+
   public let id = UUID()
-  private let stream: Stream<Element>
-  private let consumers = ThreadSafe<[UUID: AsyncStream<Element>.Continuation]>([:])
-  private let consumersTask = ThreadSafe<Task<Void, Never>?>(nil)
-  
+  private let core: Core
+
   public init(bufferingPolicy limit: AsyncStream<Element>.Continuation.BufferingPolicy = .unbounded) {
     self.init(bufferingPolicy: limit) { _ in }
   }
-  
+
   public init(bufferingPolicy limit: AsyncStream<Element>.Continuation.BufferingPolicy = .unbounded, _ build: (AsyncStream<Element>.Continuation) -> Void) {
-    self.stream = Stream(elementType: Element.self, bufferingPolicy: limit, build)
+    self.core = Core(bufferingPolicy: limit, build)
   }
-  
+
   public func makeAsyncIterator() -> AsyncStream<Element>.Iterator {
-    defer {
-      self._runIfNeeded()
-    }
-    let id = UUID()
-    let stream = Stream(elementType: Element.self) { _ in }
-    stream.onTermination = { @Sendable [weak consumers] _ in
-      let stop = consumers?.write { consumers in
-        _ = consumers.removeValue(forKey: id)
-        return consumers.isEmpty
-      } ?? true
-      guard stop else { return }
-      self._stop()
-    }
-    self.consumers.write { consumers in
-      consumers[id] = stream.continuation
-    }
-    return stream.asyncStream.makeAsyncIterator()
+    self.core.subscribe().makeAsyncIterator()
   }
-  
+
   // MARK: - Publishing
-  
+
   @discardableResult
   public func yield(_ value: Element) -> AsyncStream<Element>.Continuation.YieldResult {
-    return self.stream.continuation.yield(value)
+    self.core.source.continuation.yield(value)
   }
 
   public func finish() {
-    self.stream.continuation.finish()
-  }
-  
-  // MARK: - Private
-  
-  private func _runIfNeeded() {
-    self.consumersTask.write { task in
-      guard task == nil else { return }
-      
-      task = Task { @Sendable in
-        do {
-          try Task.checkCancellation()
-          
-          for await value in stream.asyncStream {
-            try Task.checkCancellation()
-            let consumers = self.consumers.value.values
-            guard !consumers.isEmpty else { continue }
-            for consumer in consumers {
-              consumer.yield(value)
-            }
-          }
-          
-          let consumers = self.consumers.value.values
-          guard !consumers.isEmpty else { return }
-          for consumer in consumers {
-            consumer.finish()
-          }
-        } catch {
-          let consumers = self.consumers.value.values
-          for consumer in consumers {
-            consumer.finish()
-          }
-          return
-        }
-      }
-    }
-  }
-  
-  private func _stop() {
-    self.consumersTask.write { task in
-      task?.cancel()
-      task = nil
-    }
+    self.core.source.continuation.finish()
   }
 }
 
+// MARK: - BroadcastAsyncStream + Core
+
 extension BroadcastAsyncStream {
-  fileprivate struct Stream<StreamElement: Sendable>: Sendable {
-    let id: UUID
-    fileprivate var asyncStream: AsyncStream<StreamElement>!
-    fileprivate var continuation: AsyncStream<StreamElement>.Continuation!
-    
-    init(_ id: UUID = UUID(), elementType: StreamElement.Type = StreamElement.self, bufferingPolicy limit: AsyncStream<StreamElement>.Continuation.BufferingPolicy = .unbounded, _ build: (AsyncStream<StreamElement>.Continuation) -> Void) {
-      self.id = id
-      
-      let (stream, continuation) = AsyncStream.makeStream(of: elementType, bufferingPolicy: limit)
-      self.asyncStream = stream
-      self.continuation = continuation
+  /// The shared state of every copy of one stream.
+  ///
+  /// Values go into `source` and a single pump task forwards them to the consumers, so all consumers see them in the
+  /// same order. The pump starts with the first consumer and runs until `source` finishes. It is never cancelled when
+  /// consumers leave: cancelling a task that iterates an `AsyncStream` ends that stream for good. When the last copy of
+  /// the stream goes away, `deinit` finishes `source`, which ends the pump.
+  fileprivate final class Core: Sendable {
+    private struct State: Sendable {
+      var consumers: [UUID: AsyncStream<Element>.Continuation] = [:]
+      var pump: Task<Void, Never>?
+      var finished = false
+    }
+
+    let source: (stream: AsyncStream<Element>, continuation: AsyncStream<Element>.Continuation)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(bufferingPolicy limit: AsyncStream<Element>.Continuation.BufferingPolicy, _ build: (AsyncStream<Element>.Continuation) -> Void) {
+      let (stream, continuation) = AsyncStream.makeStream(of: Element.self, bufferingPolicy: limit)
+      self.source = (stream, continuation)
       build(continuation)
     }
 
-    public var onTermination: (@Sendable (AsyncStream<StreamElement>.Continuation.Termination) -> Void)? {
-      get {
-        return continuation.onTermination
+    deinit {
+      self.source.continuation.finish()
+    }
+
+    /// A new consumer's stream of the values yielded from now on.
+    func subscribe() -> AsyncStream<Element> {
+      let (stream, continuation) = AsyncStream.makeStream(of: Element.self)
+      let id = UUID()
+      continuation.onTermination = { [weak self] _ in
+        self?.state.withLock { _ = $0.consumers.removeValue(forKey: id) }
       }
-      nonmutating set {
-        continuation.onTermination = newValue
+
+      let finished = self.state.withLock { state in
+        guard !state.finished else { return true }
+        state.consumers[id] = continuation
+        if state.pump == nil {
+          state.pump = self.makePump()
+        }
+        return false
+      }
+      if finished {
+        continuation.finish()
+      }
+      return stream
+    }
+
+    private func makePump() -> Task<Void, Never> {
+      let source = self.source.stream
+      return Task { [weak self] in
+        for await value in source {
+          self?.publish(value)
+        }
+        self?.finishConsumers()
+      }
+    }
+
+    private func publish(_ value: Element) {
+      let consumers = self.state.withLock { Array($0.consumers.values) }
+      for consumer in consumers {
+        consumer.yield(value)
+      }
+    }
+
+    private func finishConsumers() {
+      let consumers = self.state.withLock { state in
+        state.finished = true
+        defer { state.consumers.removeAll() }
+        return Array(state.consumers.values)
+      }
+      for consumer in consumers {
+        consumer.finish()
       }
     }
   }
@@ -126,23 +127,31 @@ extension BroadcastAsyncStream {
 // MARK: - BroadcastAsyncStream + MapValues
 
 extension BroadcastAsyncStream {
+  /// A stream of `transform` applied to every value of this one, with errors delivered as `.failure`.
+  ///
+  /// The mapping task subscribes to this stream at once, so values are not missed before someone iterates the result.
+  /// It stops when the result goes away or finishes, so a quiet source does not keep it alive.
   public func mapValues<U: Sendable>(transform: @Sendable @escaping (Element) async throws -> U) -> BroadcastAsyncStream<Result<U, any Error>> {
-    return BroadcastAsyncStream<Result<U, any Error>> { continuation in
-      Task {
-        for await value in self {
-          
-          let mapped: Result<U, any Error>
-          do {
-            mapped = .success(try await transform(value))
-          } catch {
-            mapped = .failure(error)
-          }
-          let result = continuation.yield(mapped)
-          if case .terminated = result { return }
+    let mapped = BroadcastAsyncStream<Result<U, any Error>>()
+    let output = mapped.core
+
+    let task = Task { [weak output] in
+      for await value in self {
+        guard let output else { return }
+        let result: Result<U, any Error>
+        do {
+          result = try await .success(transform(value))
+        } catch {
+          result = .failure(error)
         }
-        continuation.finish()
+        if case .terminated = output.source.continuation.yield(result) {
+          return
+        }
       }
+      output?.source.continuation.finish()
     }
+    output.source.continuation.onTermination = { _ in task.cancel() }
+    return mapped
   }
 }
 
@@ -157,8 +166,8 @@ extension BroadcastAsyncStream: Equatable {
 // MARK: - BroadcastAsyncStream + Hashable
 
 extension BroadcastAsyncStream: Hashable {
+  /// Hashes `id` only, matching `==`.
   public func hash(into hasher: inout Hasher) {
-    hasher.combine(id)
-    hasher.combine([UUID](consumers.value.keys))
+    hasher.combine(self.id)
   }
 }
