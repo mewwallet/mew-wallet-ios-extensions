@@ -8,7 +8,6 @@
 import Foundation
 import Combine
 
-@available(iOS 13.0, *)
 extension Publishers {
   public final class SubscribersCounter<Upstream>: Publisher where Upstream: Publisher {
     public private(set) var numberOfSubscribers = 0
